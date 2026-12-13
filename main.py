@@ -142,8 +142,11 @@ class StatusWriter:
         if not token or not repo:
             return
         url = f"https://x-access-token:{token}@github.com/{repo}.git"
+        # `git add` quiere la ruta relativa al repo, no al directorio actual: el
+        # JSON vive en `state/status/` y el clon esta en `state/`.
+        relative = os.path.relpath(self.path, self.repo_dir).replace(os.sep, "/")
         try:
-            run_git(["add", self.path], cwd=self.repo_dir)
+            run_git(["add", "--", relative], cwd=self.repo_dir)
             run_git(
                 ["-c", "user.name=recome-custom", "-c", "user.email=actions@github.com",
                  "commit", "-m", f"estado {self.status.job}: {self.status.step}"],
@@ -282,7 +285,7 @@ def upload_all(files: list[dict[str, Any]], title: str, language: str,
                     "host": result.host_name,
                     "height": result.height,
                     "embedUrl": result.embed_url,
-                    "link": result.link,
+                    "code": result.code,
                 })
         except Exception as exc:
             print(f"[aviso] {host.name} {item['label']}: {exc}", flush=True)
