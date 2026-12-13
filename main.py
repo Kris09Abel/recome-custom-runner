@@ -69,6 +69,7 @@ class Status:
     error: str = ""
     source_height: int = 0
     duration_seconds: float = 0.0
+    subtitle: bool = False
     qualities: list[dict[str, Any]] = field(default_factory=list)
     servers: list[dict[str, Any]] = field(default_factory=list)
     panel_total: int = 0
@@ -97,6 +98,7 @@ class Status:
             "error": self.error,
             "sourceHeight": self.source_height,
             "durationSeconds": self.duration_seconds,
+            "subtitle": self.subtitle,
             "qualities": self.qualities,
             "servers": self.servers,
             "panelTotal": self.panel_total,
@@ -212,14 +214,43 @@ def ladder_for(height: int) -> list[int]:
     return [h for h in standard if h <= height] or [height]
 
 
+def escape_filter_path(path: str) -> str:
+    """Escapa una ruta para usarla dentro de un filtro de ffmpeg.
+
+    ffmpeg parsea el filtro dos veces: primero separa por comas y dos puntos, y
+    luego interpreta las comillas. Una ruta con `:`, `'` o `\\` rompe el filtro
+    entero si no se escapa, y en Windows las rutas llevan dos puntos siempre.
+    """
+    text = path.replace("\\", "/")
+    for char in ("\\", ":", "'", ",", "[", "]"):
+        text = text.replace(char, "\\" + char)
+    return text
+
+
+def subtitle_filter(subtitle: str, fonts_dir: str) -> str:
+    """Filtro que quema un .ass sobre el video."""
+    args = f"filename='{escape_filter_path(subtitle)}'"
+    if fonts_dir and os.path.isdir(fonts_dir):
+        args += f":fontsdir='{escape_filter_path(fonts_dir)}'"
+    return f"subtitles={args}"
+
+
 def encode_variant(source: str, output: str, height: int, duration: float,
-                   progress) -> dict[str, Any]:
-    """Codifica una altura. Devuelve lo que hay que reportar."""
+                   progress, subtitle: str = "", fonts_dir: str = "") -> dict[str, Any]:
+    """Codifica una altura. Devuelve lo que hay que reportar.
+
+    Si se pasa `subtitle`, el .ass se quema sobre el video ya escalado: asi el
+    texto se renderiza a la resolucion final y no se pixela al reducir.
+    """
     started = time.time()
+    chain = [f"scale=-2:{height}:flags=lanczos"]
+    if subtitle:
+        chain.append(subtitle_filter(subtitle, fonts_dir))
+
     cmd = [
         binary("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error",
         "-i", source,
-        "-vf", f"scale=-2:{height}:flags=lanczos",
+        "-vf", ",".join(chain),
         "-c:v", "libx264", "-preset", "medium", "-crf", "21",
         "-profile:v", "high", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "128k", "-ac", "2",
@@ -330,6 +361,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--status-dir", default="status")
     parser.add_argument("--status-repo", default="", help="clon del repo de datos")
     parser.add_argument("--work-dir", default="work")
+    parser.add_argument("--subtitle", default="", help=".ass a quemar sobre el video")
+    parser.add_argument("--fonts-dir", default="", help="carpeta con las fuentes del .ass")
     parser.add_argument("--no-push", action="store_true")
     args = parser.parse_args(argv)
 
@@ -340,6 +373,7 @@ def main(argv: list[str] | None = None) -> int:
         title=args.title,
         language=args.language,
     )
+    status.subtitle = bool(args.subtitle)
     writer = StatusWriter(
         status, args.status_dir, push=not args.no_push,
         repo_dir=args.status_repo or args.status_dir,
@@ -368,7 +402,10 @@ def main(argv: list[str] | None = None) -> int:
         heights = ladder_for(info["height"])
         status.step = "codificando"
         status.percent = 10
-        status.message = f"{len(heights)} calidades: {', '.join(f'{h}p' for h in heights)}"
+        status.message = (
+            f"{len(heights)} calidades: {', '.join(f'{h}p' for h in heights)}"
+            + (" · con subtítulos quemados" if args.subtitle else "")
+        )
         writer.write()
 
         work = os.path.join(args.work_dir, args.job)
@@ -384,7 +421,10 @@ def main(argv: list[str] | None = None) -> int:
                 status.message = f"codificando {height}p"
                 writer.write(push=False)
 
-            result = encode_variant(args.input, output, height, info["duration"], progress)
+            result = encode_variant(
+                args.input, output, height, info["duration"], progress,
+                subtitle=args.subtitle, fonts_dir=args.fonts_dir,
+            )
             result["path"] = output
             result["episode"] = args.episode
             files.append(result)

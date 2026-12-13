@@ -38,6 +38,14 @@ on:
       asset_url:
         description: "URL del Release con el video"
         required: true
+      subtitle_url:
+        description: "URL del asset con el .ass (opcional)"
+        required: false
+        default: ""
+      fonts_url:
+        description: "URL del asset con las fuentes en .zip (opcional)"
+        required: false
+        default: ""
 
 concurrency:
   # Cada episodio es su propio trabajo: dos episodios pueden convertirse a la vez.
@@ -127,6 +135,8 @@ jobs:
       - name: Descargar el video
         env:
           ASSET_URL: ${{ github.event.inputs.asset_url }}
+          SUBTITLE_URL: ${{ github.event.inputs.subtitle_url }}
+          FONTS_URL: ${{ github.event.inputs.fonts_url }}
           JOB: ${{ github.event.inputs.job }}
         run: |
           mkdir -p entrada
@@ -136,6 +146,25 @@ jobs:
                -o "entrada/${JOB}.mp4" "${ASSET_URL}"
           ls -lh "entrada/${JOB}.mp4"
 
+          # Subtitulo editado en la app y fuentes que usa su .ass. Los dos son
+          # opcionales: sin ellos el video se convierte tal cual.
+          if [ -n "${SUBTITLE_URL}" ]; then
+            curl -sSL --fail -H "Authorization: Bearer ${DATA_TOKEN}" \
+                 -H "Accept: application/octet-stream" \
+                 -o "entrada/${JOB}.ass" "${SUBTITLE_URL}"
+            ls -lh "entrada/${JOB}.ass"
+          fi
+
+          if [ -n "${FONTS_URL}" ]; then
+            mkdir -p entrada/fonts
+            curl -sSL --fail -H "Authorization: Bearer ${DATA_TOKEN}" \
+                 -H "Accept: application/octet-stream" \
+                 -o "entrada/fonts.zip" "${FONTS_URL}"
+            # El zip viene del propio runner: se descomprime sin rutas absolutas.
+            unzip -q -o "entrada/fonts.zip" -d entrada/fonts
+            ls entrada/fonts | head -20
+          fi
+
       - name: Convertir y publicar
         env:
           JOB: ${{ github.event.inputs.job }}
@@ -144,6 +173,9 @@ jobs:
           TITLE: ${{ github.event.inputs.title }}
           LANGUAGE: ${{ github.event.inputs.language }}
         run: |
+          SUBTITLE=""
+          if [ -f "entrada/${JOB}.ass" ]; then SUBTITLE="entrada/${JOB}.ass"; fi
+
           python main.py \
             --job "${JOB}" \
             --input "entrada/${JOB}.mp4" \
@@ -151,6 +183,8 @@ jobs:
             --episode "${EPISODE}" \
             --title "${TITLE}" \
             --language "${LANGUAGE}" \
+            --subtitle "${SUBTITLE}" \
+            --fonts-dir "entrada/fonts" \
             --status-dir "state/status" \
             --work-dir "work" \
             --status-repo "state"
