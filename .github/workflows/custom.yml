@@ -1,0 +1,182 @@
+name: Episodio personalizado
+
+# Convierte un episodio que sube el usuario y lo publica en el panel.
+#
+# IMPORTANTE: este workflow vive en un repo PUBLICO a proposito. GitHub regala
+# minutos ilimitados en repos publicos y solo 2000 al mes en privados; una
+# conversion de 4 calidades se come la cuota privada en dos episodios. El repo
+# privado (`recome-custom`) solo guarda el video de entrada y el estado.
+#
+# Lo lanza la app (RecoMe) con un `workflow_dispatch`, pasandole el id del
+# trabajo, a que ficha y episodio pertenece y donde esta el video. El video llega
+# por un Release del repo privado: la app lo sube ahi con la API de GitHub y el
+# runner lo descarga con un token que solo puede leer ese repo.
+#
+# El progreso se escribe en la rama `status` del repo privado: la app la lee por
+# la API y muestra el avance en vivo.
+
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Id del trabajo (lo genera la app)"
+        required: true
+      canonical_id:
+        description: "Ficha del anime en el panel"
+        required: true
+      episode:
+        description: "Numero de episodio"
+        required: true
+      title:
+        description: "Titulo del anime (para nombrar los archivos)"
+        required: false
+        default: ""
+      language:
+        description: "Idioma a publicar"
+        required: false
+        default: "Subtitulado al Español"
+      asset_url:
+        description: "URL del Release con el video"
+        required: true
+
+concurrency:
+  # Cada episodio es su propio trabajo: dos episodios pueden convertirse a la vez.
+  group: recome-custom-${{ github.event.inputs.job }}
+  cancel-in-progress: false
+
+# El repo es publico: el token del workflow no necesita permisos de escritura
+# aqui. Todo lo que se escribe va al repo privado con DATA_TOKEN.
+permissions:
+  contents: read
+
+jobs:
+  convertir:
+    runs-on: ubuntu-latest
+    # 6 h es el tope de GitHub. Un episodio de 24 min en 4 calidades entra de sobra.
+    timeout-minutes: 350
+
+    env:
+      # Repo privado donde viven el video y el estado.
+      DATA_REPO: ${{ vars.DATA_REPO }}
+      DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+      GITHUB_REPOSITORY: ${{ vars.DATA_REPO }}
+      RECOME_WORK_DIR: ${{ github.workspace }}/work
+      RECOME_SITE_USER: ${{ secrets.RECOME_SITE_USER }}
+      RECOME_SITE_PASS: ${{ secrets.RECOME_SITE_PASS }}
+      RECOME_SITE_SESSION: ${{ secrets.RECOME_SITE_SESSION }}
+      RECOME_SITE_URL: ${{ secrets.RECOME_SITE_URL }}
+      RECOME_DIRECTORY_URL: ${{ secrets.RECOME_DIRECTORY_URL }}
+      RECOME_HOSTS: ${{ secrets.RECOME_HOSTS }}
+      RECOME_SSH_KEY: ${{ secrets.RECOME_SSH_KEY }}
+      RECOME_SSH_TARGET: ${{ secrets.RECOME_SSH_TARGET }}
+      RECOME_REMOTE_PHP: ${{ secrets.RECOME_REMOTE_PHP }}
+      RECOME_SUDO_USER: ${{ secrets.RECOME_SUDO_USER }}
+      RECOME_LANGUAGE: ${{ secrets.RECOME_LANGUAGE }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+
+      - name: Codigo del pipeline
+        env:
+          CODE_REPO_TOKEN: ${{ secrets.CODE_REPO_TOKEN }}
+        run: |
+          # El mismo codigo privado del pipeline de proveedores: hosts, panel y
+          # configuracion ya estan resueltos ahi y no tiene sentido duplicarlos.
+          git clone --depth 1 \
+            "https://x-access-token:${CODE_REPO_TOKEN}@github.com/Kris09Abel/recome-worker.git" code
+
+      - name: Dependencias
+        run: python -m pip install -q -r code/requirements.txt
+
+      - name: Rama de estado
+        env:
+          JOB: ${{ github.event.inputs.job }}
+        run: |
+          # El estado vive en el repo privado, en la rama `status`. Se clona en
+          # `state/` y se trabaja ahi: el repo publico no guarda nada.
+          git clone --depth 1 --branch status \
+            "https://x-access-token:${DATA_TOKEN}@github.com/${DATA_REPO}.git" state \
+            || {
+              # Primera vez: la rama no existe todavia.
+              git clone --depth 1 \
+                "https://x-access-token:${DATA_TOKEN}@github.com/${DATA_REPO}.git" state
+              cd state
+              git checkout --orphan status
+              git rm -rf --cached . >/dev/null 2>&1 || true
+              mkdir -p status
+              echo "# Estado de los episodios personalizados" > status/README.md
+              git add status/README.md
+              git -c user.name=recome-custom -c user.email=actions@github.com \
+                commit -m "rama de estado" >/dev/null
+              git push origin status
+              exit 0
+            }
+          mkdir -p state/status
+
+      - name: Descargar el video
+        env:
+          ASSET_URL: ${{ github.event.inputs.asset_url }}
+          JOB: ${{ github.event.inputs.job }}
+        run: |
+          mkdir -p entrada
+          # El Release es de un repo privado: se descarga con el token de datos.
+          curl -sSL --fail -H "Authorization: Bearer ${DATA_TOKEN}" \
+               -H "Accept: application/octet-stream" \
+               -o "entrada/${JOB}.mp4" "${ASSET_URL}"
+          ls -lh "entrada/${JOB}.mp4"
+
+      - name: Convertir y publicar
+        env:
+          JOB: ${{ github.event.inputs.job }}
+          CANONICAL: ${{ github.event.inputs.canonical_id }}
+          EPISODE: ${{ github.event.inputs.episode }}
+          TITLE: ${{ github.event.inputs.title }}
+          LANGUAGE: ${{ github.event.inputs.language }}
+        run: |
+          python main.py \
+            --job "${JOB}" \
+            --input "entrada/${JOB}.mp4" \
+            --canonical "${CANONICAL}" \
+            --episode "${EPISODE}" \
+            --title "${TITLE}" \
+            --language "${LANGUAGE}" \
+            --status-dir "state/status" \
+            --work-dir "work" \
+            --status-repo "state"
+
+      - name: Guardar el estado final
+        if: always()
+        env:
+          JOB: ${{ github.event.inputs.job }}
+        run: |
+          cd state
+          git add status/*.json 2>/dev/null || true
+          git -c user.name=recome-custom -c user.email=actions@github.com \
+            commit -m "estado final ${JOB}" >/dev/null 2>&1 || true
+          git push origin status || true
+
+      - name: Limpiar el Release
+        if: always()
+        env:
+          JOB: ${{ github.event.inputs.job }}
+        run: |
+          # El video de entrada ya no hace falta: se borra el Release para no
+          # acumular gigas en el repo privado.
+          RELEASE_ID=$(curl -sS -H "Authorization: Bearer ${DATA_TOKEN}" \
+            "https://api.github.com/repos/${DATA_REPO}/releases/tags/custom-${JOB}" \
+            | python -c "import sys,json; print(json.load(sys.stdin).get('id',''))" 2>/dev/null || echo "")
+          if [ -n "${RELEASE_ID}" ]; then
+            curl -sS -X DELETE -H "Authorization: Bearer ${DATA_TOKEN}" \
+              "https://api.github.com/repos/${DATA_REPO}/releases/${RELEASE_ID}" || true
+          fi
